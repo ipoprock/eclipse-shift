@@ -4831,7 +4831,7 @@ body {
       this.player = {
         x: 60, y: 380, w: CONST.PLAYER_W, h: CONST.PLAYER_H,
         vx: 0, vy: 0, facing: 1, wasFacing: 1,
-        onGround: false, wasOnShadow: false, coyote: 0, jumpBuffer: 0,
+        onGround: false, wasOnShadow: false, standingSolid: null, coyote: 0, jumpBuffer: 0,
         squashX: 1, squashY: 1, tilt: 0,
         landTimer: 0, stepDist: 0, inWind: false,
         dashTimer: 0, dashCooldown: 0, airJumpsLeft: 0,
@@ -5515,6 +5515,7 @@ body {
         p.vy = CONST.JUMP_VEL * jMult;
         p.onGround = false;
         p.wasOnShadow = false;
+        p.standingSolid = null;
         p.coyote = 0;
         p.jumpBuffer = 0;
         p.landTimer = 0;
@@ -5553,13 +5554,33 @@ body {
       p.vy = Math.min(CONST.MAX_FALL_SPEED, p.vy + grav * dt);
 
       const frozenRects = this.drones.filter(d => d.freeze > 0).map(d => ({ ...this.droneRect(d), _drone: d }));
-      const blockRects = this.blocks.map(b => this.blockRect(b));
+      const blockRects = this.blocks.map(b => ({ ...this.blockRect(b), _isPrism: !!b.castsShadow }));
       const allSolids = [...this.solids, ...blockRects, ...frozenRects];
 
-      // Horizontal step
+      // Carry player cleanly with any moving floating platform BEFORE horizontal wall checks
+      const carriedSolid = p.standingSolid;
+      if (carriedSolid && !jumpedThisTick) {
+        p.x = Math.max(0, Math.min(CONST.W - p.w, p.x + (carriedSolid.dx || 0)));
+        p.y += (carriedSolid.dy || 0);
+      }
+
+      // Horizontal step (ignore Prism vertical sides & allow gentle 14px step-up onto ledges from shadows/moving floors)
+      const preHorizBottom = p.y + p.h;
       p.x = Math.max(0, Math.min(CONST.W - p.w, p.x + p.vx * dt));
       for (const s of allSolids) {
+        if (s._isPrism) continue;
         if (this._overlap(p, s)) {
+          const stepUp = preHorizBottom - s.y;
+          if (stepUp > 0 && stepUp <= 14 && p.vy >= 0) {
+            const cand = { x: p.x, y: s.y - p.h, w: p.w, h: p.h };
+            const ceilingBlocked = allSolids.some(other => other !== s && !other._isPrism && this._overlap(cand, other));
+            if (!ceilingBlocked) {
+              p.y = s.y - p.h;
+              p.vy = Math.max(p.vy, 1);
+              p.onGround = true;
+              continue;
+            }
+          }
           if (p.vx > 0) p.x = s.x - p.w;
           else if (p.vx < 0) p.x = s.x + s.w;
           p.vx = 0;
@@ -5568,9 +5589,10 @@ body {
 
       // Vertical step + Corner-Correction Nudging
       const prevBottom = p.y + p.h;
-      const wasGround = p.onGround;
+      const wasGround = p.onGround || !!carriedSolid;
       p.y += p.vy * dt;
       p.onGround = false;
+      p.standingSolid = null;
       let onShadowNow = false;
       let standingDrone = null;
 
@@ -5588,15 +5610,14 @@ body {
               this.addRing(p.x + p.w / 2, p.y + p.h, 24, '#e2e8f0', 1.8, 0.20);
               this.emit(p.x + p.w / 2, p.y + p.h, '#cbd5e1', 7, 78);
             }
-            if (s.dx || s.dy) {
-              p.x = Math.max(0, Math.min(CONST.W - p.w, p.x + (s.dx || 0)));
-              p.y += (s.dy || 0);
-            }
             p.vy = 0;
             p.onGround = true;
             if (s._drone) standingDrone = s._drone;
-            else this.airChain = 0;
-          } else if (p.vy < 0) {
+            else {
+              if (!s._isPrism) p.standingSolid = s;
+              this.airChain = 0;
+            }
+          } else if (p.vy < 0 && !s._isPrism) {
             // Corner-correction nudge around ceiling edges
             const clipLeft = (p.x + p.w) - s.x;
             const clipRight = (s.x + s.w) - p.x;
@@ -5612,11 +5633,12 @@ body {
         }
       }
 
-      // Shadow & Refracted Prism Beam Slope Resolver
+      // Shadow & Refracted Prism Beam Slope Resolver (solid colliders take priority so shadows never push Umbra inside ledges/blocks!)
       p.rainbowBuff = false;
       if (!jumpedThisTick && p.vy >= 0) {
         const footX = p.x + p.w / 2;
         const footY = p.y + p.h;
+        const solidGroundY = p.onGround ? footY : Infinity;
         let bestY = Infinity;
         let bestStone = null;
 
@@ -5626,16 +5648,22 @@ body {
           if (footX >= x1 - 6 && footX <= x2 + 6 && x2 > x1) {
             const t = Math.max(0, Math.min(1, (footX - x1) / (x2 - x1)));
             const surfY = y1 + t * (y2 - y1);
+            const st = sh.stoneType || 'shadow';
             const snapRange = p.wasOnShadow ? CONST.STICKY_SLOPE_DIST : 4;
             if (prevBottom <= surfY + 14 && footY >= surfY - snapRange && surfY < bestY) {
+              if (p.onGround && st !== 'bounce' && surfY >= solidGroundY - 0.5) continue;
+              const candRect = { x: p.x, y: surfY - p.h, w: p.w, h: p.h };
+              const hitsSolid = allSolids.some(s => !s._isPrism && s.y < surfY && this._overlap(candRect, s));
+              if (hitsSolid) continue;
               bestY = surfY;
-              bestStone = sh.stoneType || 'shadow';
+              bestStone = st;
             }
           }
         }
 
         if (bestY < Infinity) {
           p.y = bestY - p.h;
+          p.standingSolid = null;
           if (bestStone === 'bounce') {
             p.vy = -645;
             p.onGround = false;
